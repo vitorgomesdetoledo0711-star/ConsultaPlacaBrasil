@@ -1,0 +1,162 @@
+// Servidor intermediário: a chave da API fica só aqui (arquivo .env). Node 20.12+.
+const fs = require('fs');
+const http = require('http');
+const path = require('path');
+try {
+  process.loadEnvFile(path.join(__dirname, '.env'));
+} catch (e) {
+  if (e.code !== 'ENOENT') throw e; // sem .env: modo de teste
+}
+const { API_BASE = 'https://wdapi2.com.br/v3', API_TOKEN, PORT = 3000 } = process.env;
+const MOCK = !API_TOKEN;
+
+const numero = (nome, padrao) => {
+  const v = process.env[nome];
+  if (v === undefined || v === '') return padrao;
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < 0) throw new Error(`${nome} deve ser um número maior ou igual a zero`);
+  return n;
+};
+const LIMITE_POR_MINUTO = numero('LIMITE_POR_MINUTO', 10); // consultas por IP
+const LIMITE_DIARIO = numero('LIMITE_DIARIO', 20); // chamadas à API por dia (UTC), somando todos
+const CACHE_MS = numero('CACHE_MINUTOS', 60) * 60_000;
+const TIMEOUT_MS = numero('TIMEOUT_MS', 10_000);
+const CACHE_MAX = 5000;
+// Quantos proxies da hospedagem ficam na frente do servidor (0 = nenhum).
+// Um número maior que o real permite ao cliente forjar o IP; menor faz todos parecerem o mesmo IP.
+const PROXIES = numero('PROXIES', 0);
+
+// Página exigida pela Play Store. Sem os dados do responsável, ela não é publicada.
+const { RESPONSAVEL, EMAIL_CONTATO } = process.env;
+const PRIVACIDADE = RESPONSAVEL && EMAIL_CONTATO
+  ? fs.readFileSync(path.join(__dirname, 'privacidade.html'), 'utf8')
+    .replaceAll('{{RESPONSAVEL}}', () => RESPONSAVEL).replaceAll('{{EMAIL}}', () => EMAIL_CONTATO)
+  : null;
+
+// Tudo em memória: zera ao reiniciar e não é compartilhado entre instâncias.
+const acessos = new Map(); // ip -> quantidade no minuto atual
+const cache = new Map(); // rota/placa -> { corpo, expira }
+const emAndamento = new Map(); // rota/placa -> Promise
+let dia = '';
+let chamadasHoje = 0;
+
+setInterval(() => {
+  acessos.clear();
+  for (const [chave, { expira }] of cache) if (expira <= Date.now()) cache.delete(chave);
+}, 60_000).unref();
+
+const ipDe = (req) => {
+  const ips = (req.headers['x-forwarded-for'] || '').split(',').map((x) => x.trim());
+  return (PROXIES && ips[ips.length - PROXIES]) || req.socket.remoteAddress;
+};
+
+const excedeuLimite = (ip) => {
+  const n = (acessos.get(ip) || 0) + 1;
+  acessos.set(ip, n);
+  return n > LIMITE_POR_MINUTO;
+};
+
+const reservarChamada = () => {
+  const hoje = new Date().toISOString().slice(0, 10);
+  if (hoje !== dia) { dia = hoje; chamadasHoje = 0; }
+  if (chamadasHoje >= LIMITE_DIARIO) return false;
+  chamadasHoje++;
+  return true;
+};
+
+// Campo enviado ao app -> campo em basico.dados. Só estes saem do servidor:
+// a API também devolve motor e final do chassi, que não vão para o app.
+const CAMPOS = {
+  marca: 'marca', modelo: 'modelo', ano: 'ano', ano_modelo: 'anoModelo', cor: 'cor', combustivel: 'combustivel',
+  tipo: 'tipo', origem: 'origem', municipio: 'municipio', uf: 'uf',
+};
+
+const extrairBasico = (dados) => {
+  const saida = {};
+  for (const [campo, nome] of Object.entries(CAMPOS)) {
+    const v = dados[nome];
+    if (['string', 'number'].includes(typeof v) && v !== '') saida[campo] = v;
+  }
+  return Object.keys(saida).length ? saida : null;
+};
+
+const ROTAS = { basico: extrairBasico };
+
+const BASICO_EXEMPLO = { marca: 'EXEMPLO', modelo: 'Carro Teste', ano: 2020, ano_modelo: 2021, cor: 'Prata', municipio: 'São Paulo', uf: 'SP' };
+const EXEMPLOS = {
+  basico: BASICO_EXEMPLO,
+  completa: { ...BASICO_EXEMPLO, preco_fipe: 'R$ 30.000,00', chassi: '9BWZZZ00000000000', renavam: '00000000000', motor: 'MOTOR000000' },
+};
+
+// O usuário vê uma mensagem simples; problemas de conta e token ficam só no log do servidor.
+const erroDaApi = (status, corpo) => {
+  const codigo = corpo?.codigo;
+  console.error(`Erro da API: HTTP ${status}, codigo=${codigo}, request_id=${corpo?.request_id}`);
+  if (codigo === 'placa_nao_encontrada') return { status: 404, corpo: { erro: 'Nenhum registro encontrado para esta placa.' } };
+  if (codigo === 'placa_invalida') return { status: 400, corpo: { erro: 'Placa inválida' } };
+  return { status: 503, corpo: { erro: 'Consulta indisponível no momento. Tente mais tarde.' } };
+};
+
+const consultarApi = async (rota, placa) => {
+  if (!reservarChamada()) return { status: 503, corpo: { erro: 'Limite diário de consultas atingido. Tente amanhã.' } };
+  try {
+    const r = await fetch(`${API_BASE}/${rota}/${placa}`, {
+      headers: { Authorization: `Bearer ${API_TOKEN}`, Accept: 'application/json' },
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    const resposta = await r.json();
+    const bloco = resposta?.[rota];
+    if (!r.ok || resposta?.error) return erroDaApi(r.status, resposta);
+    if (bloco?.error) return erroDaApi(r.status, bloco);
+    const dados = ROTAS[rota](bloco?.dados || {});
+    if (!dados) {
+      console.error('Formato inesperado. Campos recebidos:', Object.keys(bloco || {}), Object.keys(bloco?.dados || {}));
+      return { status: 502, corpo: { erro: 'Resposta inesperada da API' } };
+    }
+    const corpo = { placa, ...dados };
+    if (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value);
+    cache.set(`${rota}/${placa}`, { corpo, expira: Date.now() + CACHE_MS });
+    return { status: 200, corpo };
+  } catch (e) {
+    if (e.name === 'TimeoutError') return { status: 504, corpo: { erro: 'A API demorou para responder. Tente novamente.' } };
+    return { status: 502, corpo: { erro: 'Falha ao consultar a API' } };
+  }
+};
+
+const buscar = (rota, placa) => {
+  const chave = `${rota}/${placa}`;
+  const salvo = cache.get(chave);
+  if (salvo && salvo.expira > Date.now()) return { status: 200, corpo: salvo.corpo };
+  cache.delete(chave);
+  // Pedidos simultâneos iguais compartilham uma única chamada.
+  if (!emAndamento.has(chave)) {
+    emAndamento.set(chave, consultarApi(rota, placa).finally(() => emAndamento.delete(chave)));
+  }
+  return emAndamento.get(chave);
+};
+
+http.createServer(async (req, res) => {
+  const send = (code, body) => {
+    res.writeHead(code, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+    res.end(JSON.stringify(body));
+  };
+  if (req.method !== 'GET') return send(405, { erro: 'Método não permitido' });
+  if (req.url === '/saude') return send(200, { ok: true });
+  if (req.url === '/privacidade') {
+    if (!PRIVACIDADE) return send(503, { erro: 'Defina RESPONSAVEL e EMAIL_CONTATO no servidor.' });
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    return res.end(PRIVACIDADE);
+  }
+  const m = req.url.match(/^\/(basico|completa)\/([A-Za-z0-9]{7})$/);
+  if (!m) return send(404, { erro: 'Rota ou placa inválida' });
+  const rota = m[1];
+  const placa = m[2].toUpperCase();
+  if (!/^[A-Z]{3}\d[A-Z0-9]\d{2}$/.test(placa)) return send(400, { erro: 'Placa inválida' });
+  if (excedeuLimite(ipDe(req))) return send(429, { erro: 'Muitas consultas. Aguarde um minuto.' });
+  if (MOCK) return send(200, { placa, ...EXEMPLOS[rota], teste: true });
+  // Só liberar depois de validar a compra do Google Play aqui no servidor.
+  // Sem isso, qualquer pessoa faria consultas completas sem pagar.
+  if (rota === 'completa') return send(403, { erro: 'A consulta completa ainda não está à venda.' });
+  const { status, corpo } = await buscar(rota, placa);
+  send(status, corpo);
+}).listen(PORT, () => console.log(`Porta ${PORT}${MOCK ? ' (modo de teste)' : ''}`));
