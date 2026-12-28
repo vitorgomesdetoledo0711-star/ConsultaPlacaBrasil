@@ -1,4 +1,5 @@
 // Servidor intermediário: a chave da API fica só aqui (arquivo .env). Node 20.12+.
+const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
 const path = require('path');
@@ -25,6 +26,13 @@ const CACHE_MAX = 5000;
 // Quantos proxies da hospedagem ficam na frente do servidor (0 = nenhum).
 // Um número maior que o real permite ao cliente forjar o IP; menor faz todos parecerem o mesmo IP.
 const PROXIES = numero('PROXIES', 0);
+
+// Libera a consulta completa só para testes, enquanto não há compra pelo Google Play.
+// Sem esta variável, a completa fica bloqueada. Remover antes de publicar.
+const { CODIGO_TESTE } = process.env;
+if (CODIGO_TESTE && CODIGO_TESTE.length < 12) throw new Error('CODIGO_TESTE precisa ter pelo menos 12 caracteres');
+const resumo = (t) => crypto.createHash('sha256').update(t).digest();
+const codigoCorreto = (c) => Boolean(CODIGO_TESTE && c) && crypto.timingSafeEqual(resumo(c), resumo(CODIGO_TESTE));
 
 // Página exigida pela Play Store. Sem os dados do responsável, ela não é publicada.
 const { RESPONSAVEL, EMAIL_CONTATO } = process.env;
@@ -80,7 +88,12 @@ const extrairBasico = (dados) => {
   return Object.keys(saida).length ? saida : null;
 };
 
-const ROTAS = { basico: extrairBasico };
+// A API pode devolver várias versões do veículo; "score" indica a mais provável.
+const extrairPrecoFipe = (dados) => {
+  if (!Array.isArray(dados)) return null;
+  const [melhor] = dados.filter((d) => d?.valor).sort((x, y) => (y.score || 0) - (x.score || 0));
+  return melhor ? melhor.valor + (melhor.mes_referencia ? ` (${melhor.mes_referencia})` : '') : null;
+};
 
 const BASICO_EXEMPLO = { marca: 'EXEMPLO', modelo: 'Carro Teste', ano: 2020, ano_modelo: 2021, cor: 'Prata', municipio: 'São Paulo', uf: 'SP' };
 const EXEMPLOS = {
@@ -97,30 +110,46 @@ const erroDaApi = (status, corpo) => {
   return { status: 503, corpo: { erro: 'Consulta indisponível no momento. Tente mais tarde.' } };
 };
 
-const consultarApi = async (rota, placa) => {
-  if (!reservarChamada()) return { status: 503, corpo: { erro: 'Limite diário de consultas atingido. Tente amanhã.' } };
+const chamarApi = async (rota, placa) => {
+  if (!reservarChamada()) return { falha: { status: 503, corpo: { erro: 'Limite diário de consultas atingido. Tente amanhã.' } } };
   try {
     const r = await fetch(`${API_BASE}/${rota}/${placa}`, {
       headers: { Authorization: `Bearer ${API_TOKEN}`, Accept: 'application/json' },
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
     const resposta = await r.json();
-    const bloco = resposta?.[rota];
-    if (!r.ok || resposta?.error) return erroDaApi(r.status, resposta);
-    if (bloco?.error) return erroDaApi(r.status, bloco);
-    const dados = ROTAS[rota](bloco?.dados || {});
-    if (!dados) {
-      console.error('Formato inesperado. Campos recebidos:', Object.keys(bloco || {}), Object.keys(bloco?.dados || {}));
-      return { status: 502, corpo: { erro: 'Resposta inesperada da API' } };
-    }
-    const corpo = { placa, ...dados };
-    if (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value);
-    cache.set(`${rota}/${placa}`, { corpo, expira: Date.now() + CACHE_MS });
-    return { status: 200, corpo };
+    if (!r.ok || resposta?.error) return { falha: erroDaApi(r.status, resposta) };
+    return { resposta };
   } catch (e) {
-    if (e.name === 'TimeoutError') return { status: 504, corpo: { erro: 'A API demorou para responder. Tente novamente.' } };
-    return { status: 502, corpo: { erro: 'Falha ao consultar a API' } };
+    if (e.name === 'TimeoutError') return { falha: { status: 504, corpo: { erro: 'A API demorou para responder. Tente novamente.' } } };
+    return { falha: { status: 502, corpo: { erro: 'Falha ao consultar a API' } } };
   }
+};
+
+const dadosDe = (resposta, bloco) => (resposta?.[bloco]?.error ? null : resposta?.[bloco]?.dados);
+
+const consultarApi = async (rota, placa) => {
+  const { falha, resposta } = await chamarApi(rota, placa);
+  if (falha) return falha;
+  if (resposta?.basico?.error) return erroDaApi(200, resposta.basico);
+  const dados = extrairBasico(resposta?.basico?.dados || {});
+  if (!dados) {
+    console.error('Formato inesperado. Campos recebidos:', Object.keys(resposta || {}), Object.keys(resposta?.basico?.dados || {}));
+    return { status: 502, corpo: { erro: 'Resposta inesperada da API' } };
+  }
+  if (rota === 'completa') {
+    // O preço FIPE é outra chamada. Se falhar, o restante já pago é entregue mesmo assim.
+    const preco = extrairPrecoFipe(dadosDe((await chamarApi('fipe', placa)).resposta, 'fipe'));
+    if (preco) dados.preco_fipe = preco;
+    for (const campo of ['chassi', 'renavam', 'motor']) {
+      const valor = dadosDe(resposta, campo)?.[campo];
+      if (valor) dados[campo] = valor;
+    }
+  }
+  const corpo = { placa, ...dados };
+  if (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value);
+  cache.set(`${rota}/${placa}`, { corpo, expira: Date.now() + CACHE_MS });
+  return { status: 200, corpo };
 };
 
 const buscar = (rota, placa) => {
@@ -157,7 +186,10 @@ http.createServer(async (req, res) => {
   if (MOCK) return send(200, { placa, ...EXEMPLOS[rota], teste: true });
   // Só liberar depois de validar a compra do Google Play aqui no servidor.
   // Sem isso, qualquer pessoa faria consultas completas sem pagar.
-  if (rota === 'completa') return send(403, { erro: 'A consulta completa ainda não está à venda.' });
+  const codigo = req.headers['x-codigo-teste'];
+  if (rota === 'completa' && !codigoCorreto(codigo)) {
+    return send(403, { erro: codigo && CODIGO_TESTE ? 'Código de teste incorreto.' : 'A consulta completa ainda não está à venda.' });
+  }
   const { status, corpo } = await buscar(rota, placa);
   send(status, corpo);
 }).listen(PORT, () => console.log(`Porta ${PORT}${MOCK ? ' (modo de teste)' : ''}`));
