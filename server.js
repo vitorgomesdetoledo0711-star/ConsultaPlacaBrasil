@@ -141,7 +141,8 @@ http.createServer(async (req, res) => {
     res.end(JSON.stringify(body));
   };
   if (req.method !== 'GET') return send(405, { erro: 'Método não permitido' });
-  if (req.url === '/saude') return send(200, { ok: true });
+  // "encaminhamentos" ajuda a descobrir o valor de PROXIES na hospedagem.
+  if (req.url === '/saude') return send(200, { ok: true, encaminhamentos: (req.headers['x-forwarded-for'] || '').split(',').filter(Boolean).length });
   if (req.url === '/privacidade') {
     if (!PRIVACIDADE) return send(503, { erro: 'Defina RESPONSAVEL e EMAIL_CONTATO no servidor.' });
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
