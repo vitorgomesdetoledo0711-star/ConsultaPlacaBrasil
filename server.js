@@ -20,7 +20,7 @@ const numero = (nome, padrao) => {
 };
 const LIMITE_POR_MINUTO = numero('LIMITE_POR_MINUTO', 10); // consultas por IP
 const LIMITE_DIARIO = numero('LIMITE_DIARIO', 20); // chamadas à API por dia (UTC), somando todos
-const CACHE_MS = numero('CACHE_MINUTOS', 60) * 60_000;
+const CACHE_MS = numero('CACHE_MINUTOS', 7 * 24 * 60) * 60_000; // se mudar, ajustar o prazo em privacidade.html
 const TIMEOUT_MS = numero('TIMEOUT_MS', 10_000);
 const CACHE_MAX = 5000;
 // Quantos proxies da hospedagem ficam na frente do servidor (0 = nenhum).
@@ -34,6 +34,14 @@ if (CODIGO_TESTE && CODIGO_TESTE.length < 12) throw new Error('CODIGO_TESTE prec
 const resumo = (t) => crypto.createHash('sha256').update(t).digest();
 const codigoCorreto = (c) => Boolean(CODIGO_TESTE && c) && crypto.timingSafeEqual(resumo(c), resumo(CODIGO_TESTE));
 
+// Número do bloco de vídeo premiado no AdMob. Com ele, a consulta grátis exige a confirmação do Google.
+// Só confirmações deste bloco valem: outras contas do AdMob também poderiam apontar para este servidor.
+const BLOCO_VIDEO = (process.env.BLOCO_VIDEO || '').split('/').pop();
+if (BLOCO_VIDEO && !/^\d+$/.test(BLOCO_VIDEO)) throw new Error('BLOCO_VIDEO deve ser o ID do bloco de anúncio do AdMob');
+const { ADMOB_CHAVES = 'https://www.gstatic.com/admob/reward/verifier-keys.json' } = process.env;
+const VIDEO_MS = 10 * 60_000; // validade da confirmação
+const ESPERA_VIDEO_MS = 8_000; // a confirmação pode chegar um pouco depois do fim do vídeo
+
 // Página exigida pela Play Store. Sem os dados do responsável, ela não é publicada.
 const { RESPONSAVEL, EMAIL_CONTATO } = process.env;
 const PRIVACIDADE = RESPONSAVEL && EMAIL_CONTATO
@@ -45,12 +53,16 @@ const PRIVACIDADE = RESPONSAVEL && EMAIL_CONTATO
 const acessos = new Map(); // ip -> quantidade no minuto atual
 const cache = new Map(); // rota/placa -> { corpo, expira }
 const emAndamento = new Map(); // rota/placa -> Promise
+const videos = new Map(); // token do vídeo confirmado -> validade
+const transacoes = new Map(); // confirmação já recebida -> validade
 let dia = '';
 let chamadasHoje = 0;
 
 setInterval(() => {
   acessos.clear();
-  for (const [chave, { expira }] of cache) if (expira <= Date.now()) cache.delete(chave);
+  const agora = Date.now();
+  for (const [chave, { expira }] of cache) if (expira <= agora) cache.delete(chave);
+  for (const mapa of [videos, transacoes]) for (const [chave, expira] of mapa) if (expira <= agora) mapa.delete(chave);
 }, 60_000).unref();
 
 const ipDe = (req) => {
@@ -70,6 +82,58 @@ const reservarChamada = () => {
   if (chamadasHoje >= LIMITE_DIARIO) return false;
   chamadasHoje++;
   return true;
+};
+
+// Chaves públicas do Google: renovadas a cada 12 h ou quando surge uma desconhecida (no máximo 1 vez por minuto).
+let chaves = new Map();
+let chavesEm = -Infinity;
+const chaveDoGoogle = async (id) => {
+  const idade = Date.now() - chavesEm;
+  if (idade > 12 * 3600_000 || (!chaves.has(id) && idade > 60_000)) {
+    const r = await fetch(ADMOB_CHAVES, { signal: AbortSignal.timeout(TIMEOUT_MS) });
+    chaves = new Map((await r.json()).keys.map((k) => [String(k.keyId), k.pem]));
+    chavesEm = Date.now();
+  }
+  return chaves.get(id);
+};
+
+// Recebe o aviso do AdMob de que um vídeo foi assistido. Devolve false se a assinatura não for do Google.
+const confirmarVideo = async (consulta) => {
+  const fim = consulta.lastIndexOf('&signature=');
+  if (fim < 0) return false;
+  const final = new URLSearchParams(consulta.slice(fim));
+  const chave = await chaveDoGoogle(final.get('key_id'));
+  if (!chave) return false;
+  // A documentação não diz se a assinatura cobre o texto original ou decodificado; aceita os dois.
+  // Os campos são lidos do MESMO texto que foi verificado, para não haver como trocá-los.
+  const textos = [consulta.slice(0, fim)];
+  try { textos.push(decodeURIComponent(textos[0])); } catch { /* só o original */ }
+  const assinatura = Buffer.from(final.get('signature') || '', 'base64url');
+  const texto = textos.find((x) => crypto.verify('sha256', Buffer.from(x), chave, assinatura));
+  if (texto === undefined) return false;
+
+  const dados = new URLSearchParams(texto);
+  const token = dados.get('custom_data') || '';
+  const transacao = dados.get('transaction_id');
+  let quando = Number(dados.get('timestamp'));
+  if (quando > 1e14) quando /= 1000; // o exemplo do Google está em microssegundos
+  const valida = Math.abs(Date.now() - quando) < VIDEO_MS;
+  if (dados.get('ad_unit') === BLOCO_VIDEO && valida && transacao && !transacoes.has(transacao) && /^[\w-]{16,64}$/.test(token)) {
+    transacoes.set(transacao, Date.now() + 3 * VIDEO_MS);
+    videos.set(token, Date.now() + VIDEO_MS);
+  }
+  return true;
+};
+
+// Gasta a confirmação do vídeo: cada uma vale uma consulta.
+const usarVideo = async (token) => {
+  if (!/^[\w-]{16,64}$/.test(token || '')) return false;
+  const limite = Date.now() + ESPERA_VIDEO_MS;
+  do {
+    if (videos.get(token) > Date.now()) return videos.delete(token);
+    await new Promise((r) => setTimeout(r, 250));
+  } while (Date.now() < limite);
+  return false;
 };
 
 // Campo enviado ao app -> campo em basico.dados. Só estes saem do servidor:
@@ -177,6 +241,14 @@ http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     return res.end(PRIVACIDADE);
   }
+  if (req.url.startsWith('/admob?')) {
+    try {
+      return (await confirmarVideo(req.url.slice('/admob?'.length))) ? send(200, { ok: true }) : send(403, { erro: 'Assinatura inválida' });
+    } catch (e) {
+      console.error('Falha ao confirmar vídeo:', e.name);
+      return send(503, { erro: 'Tente novamente' });
+    }
+  }
   const m = req.url.match(/^\/(basico|completa)\/([A-Za-z0-9]{7})$/);
   if (!m) return send(404, { erro: 'Rota ou placa inválida' });
   const rota = m[1];
@@ -190,6 +262,12 @@ http.createServer(async (req, res) => {
   if (rota === 'completa' && !codigoCorreto(codigo)) {
     return send(403, { erro: codigo && CODIGO_TESTE ? 'Código de teste incorreto.' : 'A consulta completa ainda não está à venda.' });
   }
+  const video = rota === 'basico' && BLOCO_VIDEO ? req.headers['x-video'] : null;
+  if (video !== null && !(await usarVideo(video))) {
+    return send(403, { erro: 'Não recebemos a confirmação do vídeo. Assista novamente.' });
+  }
   const { status, corpo } = await buscar(rota, placa);
+  // Se a consulta falhou, a pessoa não precisa ver outro vídeo para tentar de novo.
+  if (video && status !== 200) videos.set(video, Date.now() + VIDEO_MS);
   send(status, corpo);
 }).listen(PORT, () => console.log(`Porta ${PORT}${MOCK ? ' (modo de teste)' : ''}`));
