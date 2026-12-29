@@ -190,13 +190,21 @@ const INDICADORES = {
   comunicado_venda: 'comunicadoVenda', pendencia_emissao: 'pendenciaEmissao', recall: 'recall',
 };
 
+// A fonte manda números sem unidade, datas com hora zerada e "NãO APLICAVEL" em campos vazios.
+const UNIDADES = { potencia: 'cv', cilindrada: 'cm³', peso_bruto: 't' };
+const arrumar = (campo, x) => {
+  const t = String(x ?? '').trim().replace(/ 00:00:00$/, '');
+  if (!t || t === '0' || /^n[ãa]o aplic/i.test(t)) return null;
+  return UNIDADES[campo] && /^[\d.]+$/.test(t) ? `${t.replace('.', ',')} ${UNIDADES[campo]}` : t;
+};
+
 const extrairCompleta = (retorno) => {
   const v = retorno?.veiculo;
   if (!v || typeof v !== 'object') return null;
   const veiculo = {};
   for (const [campo, nome] of Object.entries(CAMPOS_COMPLETA)) {
-    const x = typeof v[nome] === 'string' ? v[nome].trim() : v[nome];
-    if (['string', 'number'].includes(typeof x) && x) veiculo[campo] = x;
+    const x = ['string', 'number'].includes(typeof v[nome]) ? arrumar(campo, v[nome]) : null;
+    if (x) veiculo[campo] = x;
   }
   if (!Object.keys(veiculo).length) return null;
   const alertas = {};
@@ -206,7 +214,7 @@ const extrairCompleta = (retorno) => {
   }
   if (typeof v.indicadorRemarcacaoChassi === 'boolean') alertas.chassi_remarcado = v.indicadorRemarcacaoChassi ? 'Sim' : 'Não';
   if (Array.isArray(v.restricoes)) {
-    const lista = v.restricoes.filter((x) => typeof x === 'string' && x.trim() && !/^(sem restri|nada consta|nenhuma)/i.test(x.trim()));
+    const lista = [...new Set(v.restricoes)].filter((x) => typeof x === 'string' && x.trim() && !/^(sem restri|nada consta|nenhuma)/i.test(x.trim()));
     alertas.restricao = lista.join('; ') || 'Nenhuma informada';
   }
   if (retorno.anoExercicio) veiculo.licenciamento = String(retorno.anoExercicio);
