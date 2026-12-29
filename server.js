@@ -10,6 +10,8 @@ try {
 }
 const { API_BASE = 'https://wdapi2.com.br/v3', API_TOKEN, PORT = 3000 } = process.env;
 const MOCK = !API_TOKEN;
+// Fonte da consulta completa (Direct Data). O token vai na URL: nunca registrar o endereço no log.
+const { DIRECTD_BASE = 'https://apiv3.directd.com.br/api', DIRECTD_TOKEN } = process.env;
 
 const numero = (nome, padrao) => {
   const v = process.env[nome];
@@ -20,8 +22,11 @@ const numero = (nome, padrao) => {
 };
 const LIMITE_POR_MINUTO = numero('LIMITE_POR_MINUTO', 10); // consultas por IP
 const LIMITE_DIARIO = numero('LIMITE_DIARIO', 20); // chamadas à API por dia (UTC), somando todos
+const LIMITE_DIARIO_COMPLETA = numero('LIMITE_DIARIO_COMPLETA', 5); // cada uma custa cerca de R$ 1,13
 const CACHE_MS = numero('CACHE_MINUTOS', 7 * 24 * 60) * 60_000; // se mudar, ajustar o prazo em privacidade.html
+const CACHE_COMPLETA_MS = 60 * 60_000; // curto: roubo, leilão e restrições mudam
 const TIMEOUT_MS = numero('TIMEOUT_MS', 10_000);
+const TIMEOUT_COMPLETA_MS = numero('TIMEOUT_COMPLETA_MS', 30_000);
 const CACHE_MAX = 5000;
 // Quantos proxies da hospedagem ficam na frente do servidor (0 = nenhum).
 // Um número maior que o real permite ao cliente forjar o IP; menor faz todos parecerem o mesmo IP.
@@ -57,6 +62,7 @@ const videos = new Map(); // token do vídeo confirmado -> validade
 const transacoes = new Map(); // confirmação já recebida -> validade
 let dia = '';
 let chamadasHoje = 0;
+let completasHoje = 0;
 
 setInterval(() => {
   acessos.clear();
@@ -76,9 +82,20 @@ const excedeuLimite = (ip) => {
   return n > LIMITE_POR_MINUTO;
 };
 
-const reservarChamada = () => {
+const virarDia = () => {
   const hoje = new Date().toISOString().slice(0, 10);
-  if (hoje !== dia) { dia = hoje; chamadasHoje = 0; }
+  if (hoje !== dia) { dia = hoje; chamadasHoje = 0; completasHoje = 0; }
+};
+
+const reservarCompleta = () => {
+  virarDia();
+  if (completasHoje >= LIMITE_DIARIO_COMPLETA) return false;
+  completasHoje++;
+  return true;
+};
+
+const reservarChamada = () => {
+  virarDia();
   if (chamadasHoje >= LIMITE_DIARIO) return false;
   chamadasHoje++;
   return true;
@@ -159,10 +176,47 @@ const extrairPrecoFipe = (dados) => {
   return melhor ? melhor.valor + (melhor.mes_referencia ? ` (${melhor.mes_referencia})` : '') : null;
 };
 
+// Campo enviado ao app -> campo em retorno.veiculo. O nome e o documento do proprietário também vêm
+// na resposta, mas NÃO saem do servidor: expor isso a qualquer pessoa com a placa põe o dono em risco.
+const CAMPOS_COMPLETA = {
+  situacao: 'situacaoVeiculo', marca: 'marca', modelo: 'modelo', ano: 'anoFabricacao', ano_modelo: 'anoModelo', cor: 'cor',
+  combustivel: 'combustivel', tipo: 'tipo', especie: 'especie', categoria: 'categoria', carroceria: 'tipoCarroceria',
+  origem: 'procedenciaVeiculo', municipio: 'municipio', uf: 'uf', chassi: 'chassi', renavam: 'renavam', motor: 'numeroMotor',
+  cambio: 'numeroCambio', potencia: 'potencia', cilindrada: 'cilindrada', passageiros: 'capacidadedePassageiros',
+  peso_bruto: 'pesoBrutoTotal', emissao_crlv: 'dataEmissaoCrlv', emissao_crv: 'dataEmissaoCrv',
+};
+const INDICADORES = {
+  roubo_furto: 'rouboFurto', leilao: 'leilao', renajud: 'renajud', receita: 'rfb', renainf: 'renainf',
+  comunicado_venda: 'comunicadoVenda', pendencia_emissao: 'pendenciaEmissao', recall: 'recall',
+};
+
+const extrairCompleta = (retorno) => {
+  const v = retorno?.veiculo;
+  if (!v || typeof v !== 'object') return null;
+  const veiculo = {};
+  for (const [campo, nome] of Object.entries(CAMPOS_COMPLETA)) {
+    const x = typeof v[nome] === 'string' ? v[nome].trim() : v[nome];
+    if (['string', 'number'].includes(typeof x) && x) veiculo[campo] = x;
+  }
+  if (!Object.keys(veiculo).length) return null;
+  const alertas = {};
+  // Indicador ausente fica de fora: "Não" só quando a fonte respondeu isso.
+  for (const [campo, nome] of Object.entries(INDICADORES)) {
+    if (typeof v.indicadores?.[nome] === 'boolean') alertas[campo] = v.indicadores[nome] ? 'Sim' : 'Não';
+  }
+  if (typeof v.indicadorRemarcacaoChassi === 'boolean') alertas.chassi_remarcado = v.indicadorRemarcacaoChassi ? 'Sim' : 'Não';
+  if (Array.isArray(v.restricoes)) {
+    const lista = v.restricoes.filter((x) => typeof x === 'string' && x.trim() && !/^(sem restri|nada consta|nenhuma)/i.test(x.trim()));
+    alertas.restricao = lista.join('; ') || 'Nenhuma informada';
+  }
+  if (retorno.anoExercicio) veiculo.licenciamento = String(retorno.anoExercicio);
+  return { ...alertas, ...veiculo };
+};
+
 const BASICO_EXEMPLO = { marca: 'EXEMPLO', modelo: 'Carro Teste', ano: 2020, ano_modelo: 2021, cor: 'Prata', municipio: 'São Paulo', uf: 'SP' };
 const EXEMPLOS = {
   basico: BASICO_EXEMPLO,
-  completa: { ...BASICO_EXEMPLO, preco_fipe: 'R$ 30.000,00', chassi: '9BWZZZ00000000000', renavam: '00000000000', motor: 'MOTOR000000' },
+  completa: { roubo_furto: 'Não', leilao: 'Sim', renajud: 'Não', recall: 'Não', restricao: 'Nenhuma informada', ...BASICO_EXEMPLO, preco_fipe: 'R$ 30.000,00', chassi: '9BWZZZ00000000000', renavam: '00000000000', motor: 'MOTOR000000' },
 };
 
 // O usuário vê uma mensagem simples; problemas de conta e token ficam só no log do servidor.
@@ -192,7 +246,47 @@ const chamarApi = async (rota, placa) => {
 
 const dadosDe = (resposta, bloco) => (resposta?.[bloco]?.error ? null : resposta?.[bloco]?.dados);
 
+const guardar = (chave, corpo, duracao) => {
+  if (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value);
+  cache.set(chave, { corpo, expira: Date.now() + duracao });
+  return { status: 200, corpo };
+};
+
+const consultarCompleta = async (placa) => {
+  const indisponivel = { status: 503, corpo: { erro: 'Consulta completa indisponível no momento. Entre 23h e 3h a fonte passa por manutenção.' } };
+  if (!DIRECTD_TOKEN) {
+    console.error('Defina DIRECTD_TOKEN para usar a consulta completa.');
+    return indisponivel;
+  }
+  if (!reservarCompleta()) return { status: 503, corpo: { erro: 'Limite diário de consultas completas atingido. Tente amanhã.' } };
+  let resposta;
+  try {
+    const r = await fetch(`${DIRECTD_BASE}/ConsultaVeicular?${new URLSearchParams({ Placa: placa, TOKEN: DIRECTD_TOKEN })}`, {
+      headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(TIMEOUT_COMPLETA_MS),
+    });
+    resposta = await r.json().catch(() => null);
+    if (!r.ok) {
+      console.error(`Erro da Direct Data: HTTP ${r.status}, resultadoId=${resposta?.metaDados?.resultadoId}, consulta=${resposta?.metaDados?.consultaUid}`);
+      return r.status === 404 ? { status: 404, corpo: { erro: 'Nenhum registro encontrado para esta placa.' } } : indisponivel;
+    }
+  } catch (e) {
+    console.error('Falha na Direct Data:', e.name);
+    return e.name === 'TimeoutError' ? { status: 504, corpo: { erro: 'A fonte demorou para responder. Tente novamente em alguns minutos.' } } : indisponivel;
+  }
+  const dados = extrairCompleta(resposta?.retorno);
+  if (!dados) {
+    // Só os nomes dos campos: os valores podem ter dados pessoais.
+    console.error(`Direct Data sem dados do veículo: resultadoId=${resposta?.metaDados?.resultadoId}, campos=${Object.keys(resposta?.retorno || {})}`);
+    return { status: 404, corpo: { erro: 'Não encontramos dados para esta placa.' } };
+  }
+  // O preço FIPE vem da API Placas. Se falhar, o restante já pago é entregue mesmo assim.
+  const preco = extrairPrecoFipe(dadosDe((await chamarApi('fipe', placa)).resposta, 'fipe'));
+  if (preco) dados.preco_fipe = preco;
+  return guardar(`completa/${placa}`, { placa, ...dados }, CACHE_COMPLETA_MS);
+};
+
 const consultarApi = async (rota, placa) => {
+  if (rota === 'completa') return consultarCompleta(placa);
   const { falha, resposta } = await chamarApi(rota, placa);
   if (falha) return falha;
   if (resposta?.basico?.error) return erroDaApi(200, resposta.basico);
@@ -201,19 +295,7 @@ const consultarApi = async (rota, placa) => {
     console.error('Formato inesperado. Campos recebidos:', Object.keys(resposta || {}), Object.keys(resposta?.basico?.dados || {}));
     return { status: 502, corpo: { erro: 'Resposta inesperada da API' } };
   }
-  if (rota === 'completa') {
-    // O preço FIPE é outra chamada. Se falhar, o restante já pago é entregue mesmo assim.
-    const preco = extrairPrecoFipe(dadosDe((await chamarApi('fipe', placa)).resposta, 'fipe'));
-    if (preco) dados.preco_fipe = preco;
-    for (const campo of ['chassi', 'renavam', 'motor']) {
-      const valor = dadosDe(resposta, campo)?.[campo];
-      if (valor) dados[campo] = valor;
-    }
-  }
-  const corpo = { placa, ...dados };
-  if (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value);
-  cache.set(`${rota}/${placa}`, { corpo, expira: Date.now() + CACHE_MS });
-  return { status: 200, corpo };
+  return guardar(`${rota}/${placa}`, { placa, ...dados }, CACHE_MS);
 };
 
 const buscar = (rota, placa) => {
